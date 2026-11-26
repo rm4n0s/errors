@@ -25,12 +25,17 @@ errors.New(tag, message string, metadata ...any) *Error   // metadata = alternat
 errors.NewErr(tag string, err error) *Error                // wraps a foreign error; Message = err.Error(); err must NOT be nil
 errors.NewErrf(tag, format string, a ...any) *Error        // like fmt.Errorf (supports %w); result is OriginalErr
 
+// Goroutines: call in the parent, run the result in the child (see R7)
+errors.Async(fn func() error) func() error                 // an *Error returned by fn gets the parent's route in front
+errors.AsyncRecover(fn func() error) func() error          // same, and a panic in fn is returned as an *Error with Tag errors.TagPanic
+
 // Conversion
 errors.FromError(err error) (*Error, bool)                 // plain type assertion; does NOT unwrap
+errors.All(err error) []*Error                             // every *Error in the tree, through Join and %w; outermost first
 errors.FromJson(errj ErrorJson) *Error                     // rebuild from a logged ErrorJson
 
 // Re-exports of the standard library, so you never need to import both packages
-errors.Is, errors.As, errors.Unwrap
+errors.Is, errors.As, errors.Unwrap, errors.Join
 
 // Methods on *Error (all setters return the same *Error, so they chain)
 (*Error).SetMetadata(kv ...any) *Error       // MERGES into existing metadata; later keys overwrite earlier ones
@@ -39,7 +44,7 @@ errors.Is, errors.As, errors.Unwrap
 (*Error).Route() string                      // "A->B.C->D.Tag", trimmed at the caller (see section 4)
 (*Error).HasRoute(sub string) bool           // substring match against Route()
 (*Error).ToJson() *ErrorJson                 // same trimming as Route(); Metadata is a copy
-(*Error).StackFrames(all bool) []StackFrame  // innermost first; all=false trims like Route()
+(*Error).StackFrames(all bool) []StackFrame  // innermost first; all=false trims like Route(), all=true also keeps Go runtime frames
 (*Error).StackTrace() string                 // full human-readable trace with file:line
 (*Error).LogValue() slog.Value               // slog.LogValuer: keys Tag, Message, Route, OriginalErr, Metadata, StackFrames
 (*Error).Format(fmt.State, rune)             // %v %s = Message; %+v = Message + "\n" + StackTrace()
@@ -179,12 +184,66 @@ Never branch on `err.Error()` or `Message`. Messages are for humans and may chan
 
 Create sentinels with a struct literal as shown above, **never** with `errors.New` at package level. `New`
 captures the stack where it runs, so a package-level `var ErrX = errors.New(...)` has the route
-`goexit->main->doInit->doInit1->init.Tag`, and every function that returns it reports that same wrong path.
+`init.Tag`, and every function that returns it reports that same wrong path.
 
 ### R6. Import only this package.
 
-It re-exports `Is`, `As` and `Unwrap`. If you really need something it does not export (for example
-`errors.Join`), import the standard library under an alias: `stdErrors "errors"`.
+It re-exports `Is`, `As`, `Unwrap` and `Join`. If you really need something it does not export (for example
+`errors.ErrUnsupported`), import the standard library under an alias: `stdErrors "errors"`.
+
+### R7. Hand work to a goroutine through `errors.Async`.
+
+A goroutine has its own call stack. It starts at the goroutine's function and does not contain the function
+that started it, so an error created there has a route with no parent. `errors.Async` fixes this: it records
+the call stack where it is called, and puts it in front of the route of any `*Error` the function returns.
+
+```go
+func (s *Service) Run() error {
+    ch := make(chan error, 1)
+    work := errors.Async(func() error { return s.worker() }) // called in the parent
+    go func() { ch <- work() }()                             // run in the child
+    return <-ch
+}
+// Route: Service.Run->Service.Run.func1->Service.worker.Tag
+```
+
+The route is the same as if `Run` had called the closure directly, so a test does not change when a call
+becomes concurrent. The `go` statement, `errgroup`, `sync.WaitGroup` and the Go runtime never appear in it.
+
+- Call `Async` **outside** the goroutine. This is wrong, because it records the child's stack and the parent
+  is lost: `go func() { ch <- errors.Async(work)() }()`.
+- With `errgroup`, pass the result straight in: `g.Go(errors.Async(func() error { return s.worker() }))`.
+- With a worker pool or a queue, call `Async` where the job is **submitted**, and store the returned function
+  in the job. The route then starts at the submitter, not at the function that started the pool.
+- The function must **return** the error. An error sent on a channel from inside the function does not pass
+  through `Async`, so its route starts at the goroutine's own function.
+- If the work produces a value, assign it to a variable from inside the closure.
+- A panic in a goroutine stops the whole program. Use `errors.AsyncRecover` instead of `errors.Async` when the
+  caller must get an error instead. The error has the Tag `errors.TagPanic`, the panic value as its Message
+  (and as `OriginalErr` when the value is an error), and a route that ends at the function that panicked:
+  `Service.Run->Service.worker->parse.Panic`.
+- When several goroutines can fail, collect what they return and combine it with `errors.Join`. The caller
+  reads the errors back with `errors.All`, because `FromError` does not look inside a joined error:
+
+  ```go
+  func (s *Service) RunAll(ids []int) error {
+      errs := make([]error, len(ids)) // one slot per goroutine, so no lock is needed
+      var wg sync.WaitGroup
+      for i, id := range ids {
+          work := errors.Async(func() error { return s.worker(id) })
+          wg.Go(func() { errs[i] = work() })
+      }
+      wg.Wait()
+      return errors.Join(errs...) // nil when every slot is nil
+  }
+
+  for _, e := range errors.All(err) {
+      if !e.HasRoute("Service.RunAll->Service.RunAll.func1->Service.worker.WorkFailed") { ... }
+  }
+  ```
+
+- An `*Error` is not safe for concurrent use. Do not call `SetMetadata`, `RemoveMetadata` or `SetMessage` on
+  an error that another goroutine can still reach, and never on a sentinel.
 
 ## 4. Testing error paths (the reason this package exists)
 
@@ -212,6 +271,10 @@ Route format, exactly:
 - Frames run from outermost to innermost, joined by `->`.
 - A method frame is `StructName.FuncName` (pointer `*` removed). A function frame is `FuncName`.
 - **Package names never appear.**
+- Frames of the Go runtime (`goexit`, `main`, `gopanic`...) never appear.
+- An error returned through `errors.Async` continues with the frames of the function that called `Async`
+  (see R7). An error from a goroutine started without `Async` starts at the goroutine's function, for example
+  `Run.func1->worker.Tag`.
 - The last frame ends with `.` + Tag.
 - `Route()`, `HasRoute()`, `ToJson()` and `StackFrames(false)` stop at the function that called them, so in a
   test the route starts just below the test function. If that function is the one that created the error, the
@@ -273,5 +336,7 @@ For a quick look while debugging, `fmt.Printf("%+v\n", err)` prints the message 
 - [ ] Constructors are called inside the failing function, not inside a helper.
 - [ ] Tags are constants. Code branches on Tag or `errors.Is`, never on the message.
 - [ ] Sentinels are struct literals (`&errors.Error{Tag: ...}`), never package-level `errors.New`.
+- [ ] Work handed to a goroutine is wrapped with `errors.Async` or `errors.AsyncRecover`, called outside the goroutine.
+- [ ] Errors from several goroutines are combined with `errors.Join` and read back with `errors.All`.
 - [ ] Errors are logged with `slog` as `"err", err`, without manual `ToJson`/`json.Marshal`.
 - [ ] Each tagged failure has a test that asserts its path with `HasRoute("...->...Tag")`.

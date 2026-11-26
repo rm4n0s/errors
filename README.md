@@ -100,6 +100,37 @@ func TestReproduceIssue482(t *testing.T) {
 
 Without slog, use `appErr.ToJson()` and marshal the result yourself, and `errors.FromJson(logged)` to turn it back into an `*errors.Error`.
 
+### Keep the route across goroutines
+
+A goroutine's call stack does not contain the function that started it. Wrap the work with `errors.Async`
+before handing it off, and the route continues with the caller of `Async`, exactly as if the function had
+been called directly:
+
+```go
+func (s *Service) Run() error {
+    ch := make(chan error, 1)
+    work := errors.Async(func() error { return s.worker() }) // call it in the parent
+    go func() { ch <- work() }()                             // run it in the child, or g.Go(work) with errgroup
+    return <-ch
+}
+// Route: Service.Run->Service.Run.func1->Service.worker.WorkFailed
+```
+
+For a worker pool, call `errors.Async` where the job is submitted. Without `Async` the route starts at the
+goroutine's own function. Frames of the Go runtime, such as `goexit`, never appear in a route.
+
+`errors.AsyncRecover` does the same and also turns a panic in the goroutine into an error with the tag
+`errors.TagPanic`, whose route ends at the function that panicked.
+
+When several goroutines can fail, combine their errors with `errors.Join` and read them back with
+`errors.All`, which returns every `*errors.Error` inside a joined or wrapped error:
+
+```go
+for _, e := range errors.All(err) {
+    fmt.Println(e.Route())
+}
+```
+
 ### Print the stack trace
 
 `fmt.Printf("%+v", err)` prints the message followed by the stack trace. `%v` and `%s` print only the message.

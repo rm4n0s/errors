@@ -11,10 +11,14 @@ import (
 	"strings"
 )
 
+// maxFrames is how many frames one stack capture keeps.
+const maxFrames = 32
+
 var (
 	Is     = errors.Is
 	As     = errors.As
 	Unwrap = errors.Unwrap
+	Join   = errors.Join
 )
 
 type StackFrame struct {
@@ -28,7 +32,7 @@ type Error struct {
 	Message     string
 	Metadata    map[string]any
 	OriginalErr error
-	pcs         []uintptr    // max 32 frames
+	pcs         []uintptr    // maxFrames per capture; Async appends the parent's capture
 	resolved    []StackFrame // set instead of pcs when rebuilt via FromJson()
 }
 
@@ -41,20 +45,20 @@ type ErrorJson struct {
 }
 
 func New(tag, message string, metadata ...any) *Error {
-	pcs := make([]uintptr, 32)
+	pcs := make([]uintptr, maxFrames)
 	n := runtime.Callers(2, pcs)
 	md := argsToMap(metadata...)
 	return &Error{Tag: tag, Message: message, pcs: pcs[:n], Metadata: md}
 }
 
 func NewErr(tag string, err error) *Error {
-	pcs := make([]uintptr, 32)
+	pcs := make([]uintptr, maxFrames)
 	n := runtime.Callers(2, pcs)
 	return &Error{Tag: tag, Message: err.Error(), pcs: pcs[:n], OriginalErr: err}
 }
 
 func NewErrf(tag, format string, a ...any) *Error {
-	pcs := make([]uintptr, 32)
+	pcs := make([]uintptr, maxFrames)
 	n := runtime.Callers(2, pcs)
 	originalErr := fmt.Errorf(format, a...)
 	return &Error{Tag: tag, Message: originalErr.Error(), pcs: pcs[:n], OriginalErr: originalErr}
@@ -66,6 +70,38 @@ func FromError(err error) (*Error, bool) {
 		return nil, false
 	}
 	return res, true
+}
+
+// All returns every *Error in the tree of err, outermost first. It follows
+// both Unwrap() error and Unwrap() []error, so it finds the errors inside
+// errors.Join and fmt.Errorf("%w").
+func All(err error) []*Error {
+	var found []*Error
+	var walk func(error)
+	walk = func(err error) {
+		if e, ok := err.(*Error); ok {
+			if e == nil || slices.Contains(found, e) {
+				return
+			}
+			found = append(found, e)
+		}
+		switch x := err.(type) {
+		case interface{ Unwrap() error }:
+			if inner := x.Unwrap(); inner != nil {
+				walk(inner)
+			}
+		case interface{ Unwrap() []error }:
+			for _, inner := range x.Unwrap() {
+				if inner != nil {
+					walk(inner)
+				}
+			}
+		}
+	}
+	if err != nil {
+		walk(err)
+	}
+	return found
 }
 
 func FromJson(errj ErrorJson) *Error {
@@ -110,7 +146,8 @@ func (e *Error) StackFrames(all bool) []StackFrame {
 }
 
 // stackFrames returns the frames from where the error was created up to, but
-// not including, the caller frame. The creation frame is always kept.
+// not including, the caller frame. The creation frame is always kept. Unless
+// all is set, frames of the Go runtime (goexit, main, gopanic...) are left out.
 func (e *Error) stackFrames(caller StackFrame, all bool) []StackFrame {
 	if e.resolved != nil {
 		return slices.Clone(e.resolved)
@@ -130,7 +167,9 @@ func (e *Error) stackFrames(caller StackFrame, all bool) []StackFrame {
 			}
 			break
 		}
-		sfs = append(sfs, sf)
+		if all || !strings.HasPrefix(f.Function, "runtime.") {
+			sfs = append(sfs, sf)
+		}
 		if !more {
 			break
 		}
