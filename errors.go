@@ -9,10 +9,25 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // maxFrames is how many frames one stack capture keeps.
 const maxFrames = 32
+
+// stackMu guards the pcs of every Error from the moment Async can replace them:
+// an error may already be held by another goroutine (stored, logged, or returned
+// to several callers) when the function that Async wrapped returns it.
+var stackMu sync.RWMutex
+
+// pkgPrefix is the prefix of the function names of this package, such as
+// "github.com/rm4n0s/errors.".
+var pkgPrefix = func() string {
+	pc, _, _, _ := runtime.Caller(0)
+	name := runtime.FuncForPC(pc).Name() // "<import path>.init..." or "<import path>.glob..."
+	slash := strings.LastIndex(name, "/")
+	return name[:slash+1+strings.Index(name[slash+1:], ".")+1]
+}()
 
 var (
 	Is     = errors.Is
@@ -113,6 +128,14 @@ func FromJson(errj ErrorJson) *Error {
 	return e
 }
 
+// stack returns the program counters of the error's stack. The slice it returns
+// is never written again: Async replaces the whole slice.
+func (e *Error) stack() []uintptr {
+	stackMu.RLock()
+	defer stackMu.RUnlock()
+	return e.pcs
+}
+
 func (err *Error) Error() string {
 	return err.Message
 }
@@ -147,19 +170,25 @@ func (e *Error) StackFrames(all bool) []StackFrame {
 
 // stackFrames returns the frames from where the error was created up to, but
 // not including, the caller frame. The creation frame is always kept. Unless
-// all is set, frames of the Go runtime (goexit, main, gopanic...) are left out.
+// all is set, frames of the Go runtime (goexit, main, gopanic...) are left out,
+// and the frames stop at an Async wrapper: what is above it only starts the
+// goroutine (this happens when the error did not come back through the wrapper).
 func (e *Error) stackFrames(caller StackFrame, all bool) []StackFrame {
 	if e.resolved != nil {
 		return slices.Clone(e.resolved)
 	}
 
-	sfs := make([]StackFrame, 0, len(e.pcs))
-	if len(e.pcs) == 0 {
+	pcs := e.stack()
+	sfs := make([]StackFrame, 0, len(pcs))
+	if len(pcs) == 0 {
 		return sfs
 	}
-	frames := runtime.CallersFrames(e.pcs)
+	frames := runtime.CallersFrames(pcs)
 	for {
 		f, more := frames.Next()
+		if !all && strings.HasPrefix(f.Function, pkgPrefix) {
+			break
+		}
 		sf := frameFromRuntime(f)
 		if !all && sf == caller {
 			if len(sfs) == 0 {
@@ -185,10 +214,11 @@ func (e *Error) StackTrace() string {
 		}
 		return sb.String()
 	}
-	if len(e.pcs) == 0 {
+	pcs := e.stack()
+	if len(pcs) == 0 {
 		return ""
 	}
-	frames := runtime.CallersFrames(e.pcs)
+	frames := runtime.CallersFrames(pcs)
 	for {
 		f, more := frames.Next()
 		fmt.Fprintf(&sb, "%s\n\t%s:%d\n", f.Function, f.File, f.Line)

@@ -30,6 +30,10 @@ func AsyncRecover(fn func() error) func() error {
 	return handOff(fn, true)
 }
 
+// handOff is never inlined, so that the function it returns keeps a name of
+// this package, which routes recognize (see stackFrames).
+//
+//go:noinline
 func handOff(fn func() error, recoverPanic bool) func() error {
 	parent := make([]uintptr, maxFrames)
 	// skip: 0=Callers, 1=handOff, 2=Async or AsyncRecover, 3=their caller
@@ -78,14 +82,19 @@ func guard(fn func() error) (err error) {
 
 // reparent replaces, in every *Error of the tree that was created below the
 // Async wrapper whose callers are above, the wrapper frames and everything
-// above them with parent.
+// above them with parent. The error may already be shared with other
+// goroutines, so its stack is replaced as a whole, under stackMu, and never
+// changed in place: when two wrappers get the same error, the first one wins
+// and the second no longer matches.
 func reparent(err error, above, parent []uintptr, wrappers int) {
 	for _, e := range All(err) {
+		stackMu.Lock()
 		// The stack ends with the same callers only when the error was created
 		// inside this wrapper call. The frames just below them are the wrapper's.
 		cut := len(e.pcs) - len(above) - wrappers
 		if cut > 0 && slices.Equal(e.pcs[cut+wrappers:], above) {
 			e.pcs = append(e.pcs[:cut:cut], parent...)
 		}
+		stackMu.Unlock()
 	}
 }

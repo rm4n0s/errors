@@ -381,3 +381,99 @@ func TestAll_NilAndForeign(t *testing.T) {
 		t.Errorf("All(typed nil) = %v, want empty", got)
 	}
 }
+
+// ---------------------------------------------------------------------
+// Async: an error that does not come back through the wrapper, and an
+// error that several goroutines hold
+// ---------------------------------------------------------------------
+
+// runOutlived hands work to a goroutine, and that work hands more work to a
+// second goroutine whose error is given to out, not returned to the first.
+func (s *asyncService) runOutlived(out chan error) error {
+	ch := make(chan error, 1)
+	outer := errors.Async(func() error {
+		inner := errors.Async(func() error { return s.worker(1) })
+		go func() { out <- inner() }()
+		return nil
+	})
+	go func() { ch <- outer() }()
+	return <-ch
+}
+
+func TestAsync_ErrorThatOutlivesTheOuterWorkStopsAtItsWrapper(t *testing.T) {
+	s := &asyncService{}
+	out := make(chan error, 1)
+	if err := s.runOutlived(out); err != nil {
+		t.Fatalf("runOutlived() = %v, want nil", err)
+	}
+	e, _ := errors.FromError(<-out)
+
+	// The inner hand-off is in the route. The outer one is not, because the
+	// error never returned through it: the route starts at the function of
+	// the first goroutine, with no frame of this package or of the runtime.
+	want := "asyncService.runOutlived.func1->asyncService.runOutlived.func1.1->asyncService.worker.WorkFailed"
+	if got := e.Route(); got != want {
+		t.Errorf("Route() = %q, want %q", got, want)
+	}
+	if trace := e.StackTrace(); !strings.Contains(trace, "errors.handOff") {
+		t.Errorf("StackTrace() = %q, want the full stack, with the wrapper", trace)
+	}
+}
+
+func TestAsync_SharedErrorIsSafeForConcurrentReaders(t *testing.T) {
+	s := &asyncService{}
+	shared := make(chan error, 1)
+
+	// One goroutine creates the error and gives it away before returning it.
+	work := errors.Async(func() error {
+		err := s.worker(1)
+		shared <- err
+		return err
+	})
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+
+	// Another goroutine reads its route while Async replaces its stack.
+	e, _ := errors.FromError(<-shared)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 200 {
+				_ = e.Route()
+				_ = e.StackTrace()
+				_ = e.ToJson()
+			}
+		})
+	}
+	<-done
+	wg.Wait()
+
+	want := "TestAsync_SharedErrorIsSafeForConcurrentReaders.func1->asyncService.worker.WorkFailed"
+	if got := e.Route(); got != want {
+		t.Errorf("Route() = %q, want %q", got, want)
+	}
+}
+
+// sameSite runs a wrapper that returns the one stored error, from one call
+// site, on several goroutines at once.
+func sameSite(stored error, n int) {
+	var wg sync.WaitGroup
+	for range n {
+		work := errors.Async(func() error { return stored })
+		wg.Go(func() { _ = work() })
+	}
+	wg.Wait()
+}
+
+func TestAsync_OneStoredErrorReturnedToSeveralGoroutines(t *testing.T) {
+	s := &asyncService{}
+	stored := s.step()
+	e, _ := errors.FromError(stored)
+	before := e.Route()
+
+	sameSite(stored, 8)
+
+	if got := e.Route(); got != before {
+		t.Errorf("Route() = %q after passing through Async on 8 goroutines, want %q", got, before)
+	}
+}

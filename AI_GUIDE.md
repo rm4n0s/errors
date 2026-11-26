@@ -218,6 +218,11 @@ becomes concurrent. The `go` statement, `errgroup`, `sync.WaitGroup` and the Go 
 - The function must **return** the error. An error sent on a channel from inside the function does not pass
   through `Async`, so its route starts at the goroutine's own function.
 - If the work produces a value, assign it to a variable from inside the closure.
+- Work that was handed over may hand more work over. When the inner error returns through both functions, the
+  route has both parents. When it does not return through the outer one (it is logged or sent elsewhere), the
+  route starts at the function that the outer goroutine ran.
+- `Async` replaces the stack of the error it returns. Reading the route of that error on another goroutine at
+  the same moment is safe, also when the error was stored or logged before it was returned.
 - A panic in a goroutine stops the whole program. Use `errors.AsyncRecover` instead of `errors.Async` when the
   caller must get an error instead. The error has the Tag `errors.TagPanic`, the panic value as its Message
   (and as `OriginalErr` when the value is an error), and a route that ends at the function that panicked:
