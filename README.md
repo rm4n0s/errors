@@ -1,5 +1,9 @@
 # errors
 
+<p align="center">
+  <img src="logo.svg" width="160" alt="The logo of errors: a dotted route goes through three calls and ends at a warning triangle">
+</p>
+
 ## Why
 
 This package provides stack-trace-aware errors, similar to other error-handling libraries — but with one key difference: the Route() and HasRoute() methods let you write unit tests that verify not just that an error occurred, but that it occurred along a specific execution path. <br/>
